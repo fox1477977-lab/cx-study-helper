@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "学习通助手",
-  "version": "1.0.0",
-  "description": "学习通课程页辅助：原生 1x 播放、视频播完自动切下一个 Video Watching（可跳过练习）、暂停后自动恢复，悬浮面板手动切节。不修改播放倍速，不收集数据。",
+  "version": "2.0.1",
+  "description": "学习通课程页辅助：1.5倍速、自动播放、视频播完自动切下一个 Video Watching（跳过练习）、暂停自动恢复，悬浮面板手动切换。",
   "author": "fox1477977-lab",
   "content_scripts": [
     {
