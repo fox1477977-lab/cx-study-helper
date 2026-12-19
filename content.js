@@ -1,108 +1,95 @@
-/**
- * 学习通助手 · content script（Vanilla JS，无第三方依赖）
- *
- * 行为：
- *  1. 所有 *.chaoxing.com 页面与同源 iframe：视频首次可播时自动播放（unmute 失败则静音）；
- *     播放结束后通知顶层。
- *  2. 关闭「自动下一视频」或处于弹题状态时不抢播；正常 1x 播放，不修改 playbackRate。
- *  3. 鼠标离开视频区域等导致平台暂停时，短暂延迟后尝试恢复播放（最多重试 6 次）。
- *  4. 顶层课程页：右下角悬浮面板（上一节 / 下一节 / 下一视频）；视频播完自动切到下一个
- *     Video Watching 小节，中间练习默认跳过。可在面板上关闭自动切换。
- *
- * 兼容性：依赖学习通课程页的目录结构（#coursetree 下的 .posCatalog_name / cur<chapterId> 节点）
- *          与视频标题包含 "Video Watching"。平台改版后可能需要调整 CONFIG.selectors。
- */
-(() => {
+(function () {
     'use strict';
 
-    const CONFIG = {
-        // localStorage 键：'0' 表示关闭自动下一视频（默认开启）
-        storageKey: 'cxStudyHelperAutoNext',
-        selectors: {
-            catalog: '#coursetree',
-            catalogNode: '[id^="cur"]',
-            catalogName: '.posCatalog_name',
-            activeNode: '.posCatalog_active',
-            quiz: '[class*="videoquiz"], .tkTopic, .ans-videoquiz, .vjs-quiz',
-        },
-        videoTitlePattern: /video\s*watching|视频/i,
-        endedDebounceMs: 3000,      // 忽略 3 秒内重复的 ended 通知
-        autoNextDelayMs: 1500,      // 视频结束后等待平台上报进度再切下一节
-        resumeDelayMs: 600,         // 检测到暂停后多久尝试恢复
-        resumeRetries: 6,           // 暂停后恢复的最大重试次数
-        resumeRetryIntervalMs: 1500,
-        startupRetries: 40,         // 首次自动播放最多重试次数（约 60 秒）
-        startupIntervalMs: 1500,
-        scanIntervalMs: 3000,       // 定期扫描新出现的 <video>
-        bindEndedIntervalMs: 3000,  // 顶层定期给同源 iframe 里的 video 补挂 ended 监听
-        panelRefreshMs: 2000,
-    };
-
+    const RATE = 1.5;
     const MSG_SOURCE = 'cx-study-helper';
-    const IS_TOP = (() => {
-        try { return window.top === window; } catch (e) { return false; }
+    const IS_TOP = (() => { try { return window.top === window; } catch (e) { return false; } })();
+
+    /* ===================== 倍速强制 ===================== */
+    const rateDesc = (() => {
+        try { return Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'playbackRate'); } catch (e) { return null; }
     })();
 
-    /* ===================== 公共小工具 ===================== */
-
-    function isAutoEnabled() {
+    function enforceRate(video) {
+        if (!rateDesc || !rateDesc.set) return;
         try {
-            return localStorage.getItem(CONFIG.storageKey) !== '0';
-        } catch (e) {
-            return true;
-        }
+            if (Math.abs(rateDesc.get.call(video) - RATE) > 0.01) rateDesc.set.call(video, RATE);
+        } catch (e) { /* ignore */ }
     }
 
-    function clean(text) {
-        return (text || '').replace(/\s+/g, ' ').trim();
+    // 拦截播放器挂在 video/document 上的 ratechange 检测（防止“超过上限 → 暂停并重置 1x”）
+    try {
+        const stopRateChange = (e) => {
+            if (e.target && e.target.tagName === 'VIDEO') e.stopImmediatePropagation();
+        };
+        document.addEventListener('ratechange', stopRateChange, true);
+        window.addEventListener('ratechange', stopRateChange, true);
+    } catch (e) { /* ignore */ }
+
+    /* ===================== 通用 ===================== */
+    function isAutoEnabled() {
+        try { return localStorage.getItem('cxStudyHelperAutoNext') !== '0'; } catch (e) { return true; }
     }
 
-    /* ===================== 视频（所有 frame） ===================== */
+    function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
 
-    const hooked = new WeakSet();
-
-    /** 视频内弹题显示时不抢播 */
     function isQuizShowing() {
         try {
-            const els = document.querySelectorAll(CONFIG.selectors.quiz);
+            const els = document.querySelectorAll('[class*="videoquiz"], .tkTopic, .ans-videoquiz, .vjs-quiz');
             for (const el of els) {
-                const rect = el.getBoundingClientRect();
-                if (rect.width > 10 && rect.height > 10) {
-                    const style = getComputedStyle(el);
-                    if (style.display !== 'none' && style.visibility !== 'hidden') return true;
+                const r = el.getBoundingClientRect();
+                if (r.width > 10 && r.height > 10) {
+                    const cs = getComputedStyle(el);
+                    if (cs.display !== 'none' && cs.visibility !== 'hidden') return true;
                 }
             }
-        } catch (e) { /* ignore */ }
+        } catch (e) {}
         return false;
     }
 
-    /** 仅当视频处于暂停状态时尝试播放；不修改倍速 */
+    /* ===================== 视频（所有 frame） ===================== */
+    const hooked = new WeakSet();
+
     function tryStart(video) {
         if (!video || video.ended || !video.paused) return;
         try {
-            const promise = video.play();
-            if (promise && promise.catch) {
-                promise.catch(() => {
+            const p = video.play();
+            if (p && p.catch) {
+                p.catch(() => {
                     try {
                         video.muted = true;
-                        const retry = video.play();
-                        if (retry && retry.catch) retry.catch(() => {});
-                    } catch (e) { /* ignore */ }
+                        const p2 = video.play();
+                        if (p2 && p2.catch) p2.catch(() => {});
+                    } catch (e) {}
                 });
             }
-        } catch (e) { /* ignore */ }
+        } catch (e) {}
     }
 
     function hookVideo(video) {
         if (!video || hooked.has(video)) return;
         hooked.add(video);
 
+        // 实例级覆盖：播放器无论把 playbackRate 设成多少，最终都落到 RATE
+        try {
+            if (rateDesc && rateDesc.set) {
+                Object.defineProperty(video, 'playbackRate', {
+                    configurable: true,
+                    get() { return rateDesc.get.call(this); },
+                    set(_v) { rateDesc.set.call(this, RATE); }
+                });
+            }
+        } catch (e) {}
+        enforceRate(video);
+
         const state = { started: false, tries: 0 };
         video.addEventListener('playing', () => { state.started = true; }, true);
+        ['playing', 'play', 'timeupdate', 'loadedmetadata', 'canplay'].forEach((ev) => {
+            video.addEventListener(ev, () => enforceRate(video), true);
+        });
         video.addEventListener('ended', notifyEnded, true);
 
         const startIfNeeded = () => {
-            if (state.started) return;
             if (video.ended) { notifyEnded(); return; }
             tryStart(video);
         };
@@ -111,32 +98,29 @@
         });
         startIfNeeded();
 
-        // 鼠标离开视频区域 / 窗口失焦时学习通会暂停：在 1x 下自动恢复，弹题期间不抢播
+        // 倍速守护：防止播放器把倍速改回去
+        const rateTimer = setInterval(() => enforceRate(video), 800);
+
+        // 鼠标离开/失焦导致暂停时自动恢复（有弹题时不抢播）
         const resumeIfNeeded = (left) => {
             if (video.ended || !video.paused) return;
             if (!isAutoEnabled() || isQuizShowing()) return;
+            enforceRate(video);
             tryStart(video);
-            if (left > 0) {
-                setTimeout(() => {
-                    if (video.paused && !video.ended) resumeIfNeeded(left - 1);
-                }, CONFIG.resumeRetryIntervalMs);
-            }
+            if (left > 0) setTimeout(() => { if (video.paused && !video.ended) resumeIfNeeded(left - 1); }, 1500);
         };
-        video.addEventListener('pause', () => {
-            if (!video.ended) setTimeout(() => resumeIfNeeded(CONFIG.resumeRetries), CONFIG.resumeDelayMs);
-        }, true);
-        document.addEventListener('visibilitychange', () => {
-            if (!document.hidden) setTimeout(() => resumeIfNeeded(4), 500);
-        });
-        window.addEventListener('focus', () => setTimeout(() => resumeIfNeeded(4), 500));
+        video.addEventListener('pause', () => { if (!video.ended) setTimeout(() => resumeIfNeeded(20), 600); }, true);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(() => resumeIfNeeded(5), 500); });
+        window.addEventListener('focus', () => setTimeout(() => resumeIfNeeded(5), 500));
 
-        // 首次自动播放的重试窗口（开始播放后停止，不再打扰）
+        // 启动阶段重试（约 60 秒）
         const timer = setInterval(() => {
             if (state.started) { clearInterval(timer); return; }
             if (video.ended) { clearInterval(timer); notifyEnded(); return; }
-            if (++state.tries > CONFIG.startupRetries) { clearInterval(timer); return; }
+            if (++state.tries > 40) { clearInterval(timer); return; }
+            enforceRate(video);
             tryStart(video);
-        }, CONFIG.startupIntervalMs);
+        }, 1500);
     }
 
     function scanVideos(root) {
@@ -149,46 +133,34 @@
 
     function notifyEnded() {
         try {
-            if (IS_TOP) {
-                window.dispatchEvent(new CustomEvent(MSG_SOURCE + '-ended'));
-            } else {
-                window.top.postMessage({ source: MSG_SOURCE, type: 'ended' }, '*');
-            }
-        } catch (e) { /* ignore */ }
+            if (IS_TOP) window.dispatchEvent(new CustomEvent(MSG_SOURCE + '-ended'));
+            else window.top.postMessage({ source: MSG_SOURCE, type: 'ended' }, '*');
+        } catch (e) {}
     }
 
     scanVideos(document);
     try {
-        const observer = new MutationObserver((mutations) => {
-            for (const mutation of mutations) {
-                for (const node of mutation.addedNodes) {
-                    if (node.nodeType === 1) scanVideos(node);
-                }
-            }
+        const observer = new MutationObserver((muts) => {
+            for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1) scanVideos(n);
         });
-        if (document.documentElement) {
-            observer.observe(document.documentElement, { childList: true, subtree: true });
-        }
-    } catch (e) { /* ignore */ }
-    setInterval(() => scanVideos(document), CONFIG.scanIntervalMs);
+        if (document.documentElement) observer.observe(document.documentElement, { childList: true, subtree: true });
+    } catch (e) {}
+    setInterval(() => scanVideos(document), 2000);
 
-    // 非顶层 frame 只负责视频本身，不创建界面
     if (!IS_TOP) return;
 
     /* ===================== 顶层：课程目录 ===================== */
-
     function getChapterId() {
         try { return new URLSearchParams(location.search).get('chapterId'); } catch (e) { return null; }
     }
 
-    /** 返回目录中所有可点击的小节节点（按 DOM 顺序） */
     function getNodes() {
-        const root = document.querySelector(CONFIG.selectors.catalog);
+        const root = document.querySelector('#coursetree');
         if (!root) return [];
         const list = [];
-        root.querySelectorAll(CONFIG.selectors.catalogNode).forEach((el) => {
+        root.querySelectorAll('[id^="cur"]').forEach((el) => {
             if (!/^cur\d+$/.test(el.id || '')) return;
-            const span = el.querySelector(CONFIG.selectors.catalogName);
+            const span = el.querySelector('.posCatalog_name');
             if (!span) return;
             const title = clean(span.getAttribute('title') || span.textContent);
             list.push({ el, span, chapterId: el.id.slice(3), title });
@@ -199,16 +171,26 @@
     function currentIndex(nodes) {
         const cid = getChapterId();
         if (cid) {
-            const byUrl = nodes.findIndex((n) => n.chapterId === cid);
-            if (byUrl >= 0) return byUrl;
+            const i = nodes.findIndex((n) => n.chapterId === cid);
+            if (i >= 0) return i;
         }
-        return nodes.findIndex((n) =>
-            n.el.classList.contains('posCatalog_active') ||
-            n.el.querySelector(CONFIG.selectors.activeNode));
+        return nodes.findIndex((n) => n.el.classList.contains('posCatalog_active') || n.el.querySelector('.posCatalog_active'));
     }
 
-    function isVideoTitle(title) {
-        return CONFIG.videoTitlePattern.test(title || '');
+    function isVideoTitle(t) { return /video\s*watching|视频/i.test(t || ''); }
+
+    function toast(msg, ms) {
+        let el = document.getElementById('cx-study-helper-toast');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'cx-study-helper-toast';
+            el.style.cssText = 'position:fixed;left:50%;bottom:200px;transform:translateX(-50%);background:rgba(0,0,0,.82);color:#fff;padding:8px 14px;border-radius:6px;font-size:13px;z-index:2147483647;pointer-events:none;max-width:70vw;text-align:center;';
+            document.body.appendChild(el);
+        }
+        el.textContent = msg;
+        el.style.display = 'block';
+        clearTimeout(el._timer);
+        el._timer = setTimeout(() => { el.style.display = 'none'; }, ms || 2500);
     }
 
     function goToNode(target) {
@@ -238,40 +220,36 @@
         goToNode(target);
     }
 
-    /* ===================== 顶层：播放结束 → 下一视频 ===================== */
+    /* ===================== 自动下一视频 ===================== */
+    const AUTO_KEY = 'cxStudyHelperAutoNext';
+    let autoNext = true;
+    try { const v = localStorage.getItem(AUTO_KEY); if (v === '0') autoNext = false; } catch (e) {}
 
-    let autoNext = isAutoEnabled();
     let lastEndedAt = 0;
-
     function onVideoEnded() {
         const now = Date.now();
-        if (now - lastEndedAt < CONFIG.endedDebounceMs) return;
+        if (now - lastEndedAt < 3000) return;
         lastEndedAt = now;
         if (!autoNext) return;
-
         setTimeout(() => {
             const nodes = getNodes();
             if (!nodes.length) return;
             const idx = currentIndex(nodes);
             if (idx < 0) return;
             if (!nodes[idx + 1]) { toast('本节之后没有内容了'); return; }
-
             const nextVideo = nodes.slice(idx + 1).find((n) => isVideoTitle(n.title));
             if (!nextVideo) { toast('后面没有 Video Watching 视频了，已停止'); return; }
-
             toast('自动切换到下一视频：' + nextVideo.title + '（练习已跳过）', 2200);
             goToNode(nextVideo);
-        }, CONFIG.autoNextDelayMs);
+        }, 1500);
     }
 
     window.addEventListener(MSG_SOURCE + '-ended', onVideoEnded);
-    window.addEventListener('message', (event) => {
-        if (event.data && event.data.source === MSG_SOURCE && event.data.type === 'ended') {
-            onVideoEnded();
-        }
+    window.addEventListener('message', (e) => {
+        if (e.data && e.data.source === MSG_SOURCE && e.data.type === 'ended') onVideoEnded();
     });
 
-    // 兜底：从顶层访问同源 iframe 给 <video> 挂 ended 监听（只挂监听，不改播放状态）
+    // 兜底：顶层访问同源 iframe 给视频补挂 ended 监听
     const topHooked = new WeakSet();
     function bindEndedAcrossFrames() {
         const walk = (win, depth) => {
@@ -283,34 +261,19 @@
                     topHooked.add(v);
                     v.addEventListener('ended', onVideoEnded, true);
                 });
-                doc.querySelectorAll('iframe').forEach((frame) => {
-                    try { walk(frame.contentWindow, depth + 1); } catch (e) { /* cross-origin */ }
+                doc.querySelectorAll('iframe').forEach((f) => {
+                    try { walk(f.contentWindow, depth + 1); } catch (e) {}
                 });
-            } catch (e) { /* ignore */ }
+            } catch (e) {}
         };
         walk(window, 0);
     }
-    setInterval(bindEndedAcrossFrames, CONFIG.bindEndedIntervalMs);
+    setInterval(bindEndedAcrossFrames, 3000);
     bindEndedAcrossFrames();
 
-    /* ===================== 顶层：悬浮面板 ===================== */
-
-    function toast(message, duration) {
-        let el = document.getElementById('cx-study-helper-toast');
-        if (!el) {
-            el = document.createElement('div');
-            el.id = 'cx-study-helper-toast';
-            el.style.cssText = 'position:fixed;left:50%;bottom:200px;transform:translateX(-50%);background:rgba(0,0,0,.82);color:#fff;padding:8px 14px;border-radius:6px;font-size:13px;z-index:2147483647;pointer-events:none;max-width:70vw;text-align:center;';
-            document.body.appendChild(el);
-        }
-        el.textContent = message;
-        el.style.display = 'block';
-        clearTimeout(el._timer);
-        el._timer = setTimeout(() => { el.style.display = 'none'; }, duration || 2500);
-    }
-
+    /* ===================== 悬浮面板 ===================== */
     function isStudyPage() {
-        return /studentstudy/i.test(location.pathname) || !!document.querySelector(CONFIG.selectors.catalog);
+        return /studentstudy/i.test(location.pathname) || !!document.querySelector('#coursetree');
     }
 
     function buildPanel() {
@@ -321,7 +284,7 @@
         panel.id = 'cx-study-helper-panel';
         panel.style.cssText = 'position:fixed;right:16px;bottom:96px;z-index:2147483647;background:#fff;border:1px solid #d0d7de;border-radius:10px;padding:10px 12px;font:13px/1.5 "Microsoft YaHei",sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.18);color:#222;min-width:170px;';
         panel.innerHTML =
-            '<div style="font-weight:600;margin-bottom:6px;">学习通助手（原生 1x）</div>' +
+            '<div style="font-weight:600;margin-bottom:6px;">学习通助手 · 1.5x</div>' +
             '<div style="display:flex;gap:6px;">' +
             '<button data-cx-act="prev" style="flex:1;padding:4px 6px;border:1px solid #c7d2fe;background:#eef2ff;color:#3730a3;border-radius:6px;cursor:pointer;">上一节</button>' +
             '<button data-cx-act="next" style="flex:1;padding:4px 6px;border:1px solid #c7d2fe;background:#eef2ff;color:#3730a3;border-radius:6px;cursor:pointer;">下一节</button>' +
@@ -332,19 +295,19 @@
             '<div data-cx-role="status" style="margin-top:5px;font-size:11px;color:#888;"></div>';
         document.body.appendChild(panel);
 
-        panel.addEventListener('click', (event) => {
-            const button = event.target.closest('button[data-cx-act]');
-            if (!button) return;
-            if (button.dataset.cxAct === 'next') goRelative(1);
-            else if (button.dataset.cxAct === 'prev') goRelative(-1);
-            else if (button.dataset.cxAct === 'nextVideo') goNextVideo();
+        panel.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-cx-act]');
+            if (!btn) return;
+            if (btn.dataset.cxAct === 'next') goRelative(1);
+            else if (btn.dataset.cxAct === 'prev') goRelative(-1);
+            else if (btn.dataset.cxAct === 'nextVideo') goNextVideo();
         });
 
-        const checkbox = panel.querySelector('input[data-cx-act="auto"]');
-        checkbox.checked = autoNext;
-        checkbox.addEventListener('change', () => {
-            autoNext = checkbox.checked;
-            try { localStorage.setItem(CONFIG.storageKey, autoNext ? '1' : '0'); } catch (e) { /* ignore */ }
+        const cb = panel.querySelector('input[data-cx-act="auto"]');
+        cb.checked = autoNext;
+        cb.addEventListener('change', () => {
+            autoNext = cb.checked;
+            try { localStorage.setItem(AUTO_KEY, autoNext ? '1' : '0'); } catch (e) {}
             toast(autoNext ? '已开启：视频播完自动下一视频（自动跳过练习）' : '已关闭自动下一视频');
         });
 
@@ -353,8 +316,7 @@
             const nodes = getNodes();
             const idx = currentIndex(nodes);
             if (nodes.length && idx >= 0) {
-                const cur = nodes[idx];
-                const next = nodes[idx + 1];
+                const cur = nodes[idx], next = nodes[idx + 1];
                 statusEl.textContent = '当前：' + cur.title + ' · 下一节：' + (next ? next.title : '无');
             } else if (nodes.length) {
                 statusEl.textContent = '目录 ' + nodes.length + ' 节 · 未匹配当前节';
@@ -363,13 +325,12 @@
             }
         };
         refresh();
-        setInterval(refresh, CONFIG.panelRefreshMs);
+        setInterval(refresh, 2000);
     }
 
     if (document.body) buildPanel();
     else document.addEventListener('DOMContentLoaded', buildPanel, { once: true });
 
-    // 目录为异步渲染时，稍后再尝试创建面板（最多约 30 秒）
     let tries = 0;
     const buildTimer = setInterval(() => {
         if (document.getElementById('cx-study-helper-panel')) { clearInterval(buildTimer); return; }
